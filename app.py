@@ -1,9 +1,12 @@
+from contextlib import asynccontextmanager
 import json
 import os
 from pathlib import Path
+import threading
 from typing import Any
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
@@ -21,6 +24,7 @@ from modules.document_processing import (
     classify_document,
     evaluate_workflow_step_readiness,
     extract_and_validate_document,
+    get_ocr_reader,
     get_stored_document_path,
     mask_account_number,
     mask_pan_number,
@@ -30,7 +34,11 @@ from modules.document_processing import (
     validate_and_store_upload,
     validate_extraction,
 )
-from modules.loan_prediction import load_artifacts, predict_loan_application
+from modules.loan_prediction import (
+    load_artifacts,
+    predict_loan_application,
+    predict_loan_with_reason,
+)
 from modules.workflow import (
     SESSION_COOKIE_NAME,
     SESSION_TTL_SECONDS,
@@ -59,7 +67,36 @@ from modules.workflow.session_store import UUID_HEX_PATTERN, _iso_utc, _utc_now
 # CREATE FASTAPI APP
 # =========================================
 
-app = FastAPI(title="AI Loan Approval & Document Intelligence System")
+def _warmup_ocr_reader_safely() -> None:
+    """Pre-load EasyOCR and warm CPU inference kernels at server startup without blocking HTTP readiness."""
+    try:
+        import numpy as np
+
+        reader = get_ocr_reader()
+        reader.readtext(
+            np.full((96, 256), 255, dtype=np.uint8),
+            detail=0,
+            paragraph=False,
+            canvas_size=256,
+        )
+    except Exception:
+        pass
+
+
+@asynccontextmanager
+async def _app_lifespan(_app: FastAPI):
+    threading.Thread(
+        target=_warmup_ocr_reader_safely,
+        daemon=True,
+        name="easyocr-warmup",
+    ).start()
+    yield
+
+
+app = FastAPI(
+    title="AI Loan Approval & Document Intelligence System",
+    lifespan=_app_lifespan,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 UPLOADS_DIR = BASE_DIR / "outputs" / "uploads"
@@ -82,14 +119,6 @@ cleanup_expired_sessions(
 )
 
 
-PREDICTION_DISABLED_REASON = (
-    "Live prediction is intentionally disabled to avoid unreliable results: the original "
-    "benchmark dataset has no documented currency unit (loan amounts range from 500 to "
-    "35,000), and the existing model uses raw monetary values sensitive to numerical scale, "
-    "so INR application values may fall outside its training distribution."
-)
-
-
 def _app_env() -> str:
     return os.getenv("LOAN_APP_ENV", "production").strip().lower()
 
@@ -101,15 +130,6 @@ def _is_legacy_dev_predict_enabled() -> bool:
     if _app_env() == "production":
         return False
     return os.getenv("LOAN_ALLOW_UNVERIFIED_DEV_PREDICT", "false").strip().lower() == "true"
-
-
-def _is_inr_ml_prediction_enabled() -> bool:
-    """Keep live ML prediction disabled while INR values remain outside training scale."""
-    if getattr(app.state, "enable_inr_ml_prediction_for_test", False) is True:
-        return True
-    if _app_env() == "production":
-        return False
-    return os.getenv("LOAN_ENABLE_INR_ML_PREDICTION", "false").strip().lower() == "true"
 
 
 # =========================================
@@ -244,24 +264,23 @@ def home(request: Request):
 def predict_loan(request: Request, data: LoanData):
     if not _is_legacy_dev_predict_enabled():
         _require_verified_workflow_for_prediction(request)
-        if not _is_inr_ml_prediction_enabled():
-            raise HTTPException(
-                status_code=503,
-                detail=PREDICTION_DISABLED_REASON,
-            )
 
     try:
-        prediction_result = predict_loan_application(
+        prediction_result = predict_loan_with_reason(
             data.model_dump(),
             loan_artifacts,
+            currency="INR",
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     return {
         "prediction": prediction_result["prediction"],
+        "decision": prediction_result["decision"],
         "approval_probability": prediction_result["approval_probability"],
         "default_probability": prediction_result["default_probability"],
+        "reason": prediction_result["reason"],
+        "reason_factors": prediction_result["reason_factors"],
     }
 
 
@@ -281,11 +300,6 @@ def predict_form(
 ):
     if not _is_legacy_dev_predict_enabled():
         _require_verified_workflow_for_prediction(request)
-        if not _is_inr_ml_prediction_enabled():
-            raise HTTPException(
-                status_code=503,
-                detail=PREDICTION_DISABLED_REASON,
-            )
 
     input_data = {
         "id": 11111,
@@ -391,7 +405,8 @@ async def process_uploaded_document_ocr(file: UploadFile = File(...)):
     try:
         content = await file.read()
         uploaded = validate_and_store_upload(file.filename, content)
-        ocr_result = run_ocr_on_document(
+        ocr_result = await run_in_threadpool(
+            run_ocr_on_document,
             uploaded.stored_path,
             file_kind=uploaded.file_kind,
         )
@@ -427,7 +442,8 @@ async def analyze_uploaded_document(file: UploadFile = File(...)):
     try:
         content = await file.read()
         uploaded = validate_and_store_upload(file.filename, content)
-        ocr_result = run_ocr_on_document(
+        ocr_result = await run_in_threadpool(
+            run_ocr_on_document,
             uploaded.stored_path,
             file_kind=uploaded.file_kind,
         )
@@ -770,7 +786,8 @@ async def upload_workflow_step_document(
     try:
         content = await file.read()
         uploaded = validate_and_store_upload(file.filename, content, upload_dir=UPLOADS_DIR)
-        ocr_result = run_ocr_on_document(
+        ocr_result = await run_in_threadpool(
+            run_ocr_on_document,
             uploaded.stored_path,
             file_kind=uploaded.file_kind,
         )
@@ -928,6 +945,7 @@ def revalidate_workflow_step(
     session.application.submitted = False
     session.application.submitted_at = None
     session.application.submission_status = None
+    session.application.prediction = None
     rec.classification = structured_record["classification"]
     rec.structured_data = structured_record["extraction"]["structured_data"]
     rec.fields = structured_record["extraction"]["fields"]
@@ -1267,6 +1285,8 @@ def revalidate_prefilled_fields(
         )
     session.application.submitted = False
     session.application.submitted_at = None
+    session.application.submission_status = None
+    session.application.prediction = None
 
     save_session(session, session_dir=SESSIONS_DIR)
     return _workflow_json_response(
@@ -1359,7 +1379,7 @@ def submit_verified_loan_application(
     payload: WorkflowApplicationSubmitRequest,
     request: Request,
 ):
-    """Persist verified INR application with backend risk grading while keeping ML prediction disabled."""
+    """Persist verified INR application with backend risk grading and enable ML prediction."""
     session, _ = _resolve_workflow_session(request)
     if not all_documents_verified(session):
         return _workflow_json_response(
@@ -1467,12 +1487,13 @@ def submit_verified_loan_application(
         "risk_methodology": grade_result.methodology,
         "risk_disclaimer": grade_result.disclaimer,
         "risk_breakdown": [item.model_dump() for item in grade_result.breakdown],
-        "prediction_enabled": False,
-        "prediction_status": PREDICTION_DISABLED_REASON,
+        "prediction_enabled": True,
+        "prediction_status": "Ready for automated loan prediction.",
     }
     session.application.submitted = True
     session.application.submitted_at = _iso_utc(_utc_now())
-    session.application.submission_status = "verified_graded_pending_prediction_model"
+    session.application.submission_status = "verified_and_graded"
+    session.application.prediction = None
 
     save_session(session, session_dir=SESSIONS_DIR)
     return _workflow_json_response(
@@ -1481,9 +1502,128 @@ def submit_verified_loan_application(
             "message": (
                 f"Application verified, risk-graded ({grade_result.loan_grade} at "
                 f"{grade_result.assigned_interest_rate}%), and saved in {prefilled['currency']}. "
-                f"{PREDICTION_DISABLED_REASON}"
+                "Click 'Predict Loan' to generate the loan approval decision and explanation."
             ),
             "risk_assessment": grade_result.model_dump(),
+            "workflow": build_public_workflow_state(session),
+        },
+        session,
+    )
+
+
+@app.post("/api/workflow/application/predict")
+def predict_verified_workflow_loan(request: Request):
+    """Calculate full INR model inputs from verified application & predict Approved/Rejected with reason."""
+    session, _ = _resolve_workflow_session(request)
+    if not all_documents_verified(session):
+        return _workflow_json_response(
+            {
+                "status": "error",
+                "detail": (
+                    "Loan prediction blocked: Salary Slip, Bank Statement, "
+                    "and PAN Card must all be verified first."
+                ),
+                "workflow": build_public_workflow_state(session),
+            },
+            session,
+            status_code=403,
+        )
+
+    if not session.application.submitted or not session.application.user_inputs:
+        return _workflow_json_response(
+            {
+                "status": "error",
+                "detail": "Complete and save the Loan Application step before running Predict Loan.",
+                "workflow": build_public_workflow_state(session),
+            },
+            session,
+            status_code=400,
+        )
+
+    try:
+        _refresh_prefill_if_verified(session)
+        prefilled = session.application.prefilled
+        ui = session.application.user_inputs
+        loan_amnt = float(ui["loan_amnt"])
+        emp_len = float(ui["person_emp_length"])
+        cred_hist = int(ui["cb_person_cred_hist_length"])
+        grade_result = evaluate_risk_grade(
+            loan_amnt=loan_amnt,
+            annual_income=prefilled["annual_income"],
+            closing_balance=prefilled["closing_balance"],
+            person_emp_length=emp_len,
+            cb_person_cred_hist_length=cred_hist,
+        )
+    except ValueError as exc:
+        return _workflow_json_response(
+            {"status": "error", "detail": str(exc), "workflow": build_public_workflow_state(session)},
+            session,
+            status_code=422,
+        )
+
+    currency = str(prefilled.get("currency") or "INR")
+    model_inputs = {
+        "id": 11111,
+        "person_age": int(prefilled["age"]),
+        "person_income": float(prefilled["annual_income"]),
+        "person_home_ownership": str(ui["person_home_ownership"]),
+        "person_emp_length": emp_len,
+        "loan_intent": str(ui["loan_intent"]),
+        "loan_grade": grade_result.loan_grade,
+        "loan_amnt": loan_amnt,
+        "loan_int_rate": grade_result.assigned_interest_rate,
+        "loan_percent_income": grade_result.loan_to_income_ratio,
+        "cb_person_cred_hist_length": cred_hist,
+    }
+
+    try:
+        prediction_result = predict_loan_with_reason(
+            model_inputs,
+            loan_artifacts,
+            closing_balance=prefilled.get("closing_balance"),
+            balance_coverage_ratio=grade_result.balance_coverage_ratio,
+            risk_score=grade_result.risk_score,
+            risk_tier=grade_result.risk_tier,
+            currency=currency,
+        )
+    except ValueError as exc:
+        return _workflow_json_response(
+            {"status": "error", "detail": str(exc), "workflow": build_public_workflow_state(session)},
+            session,
+            status_code=422,
+        )
+
+    prediction_record = {
+        **prediction_result,
+        "predicted_at": _iso_utc(_utc_now()),
+    }
+    session.application.computed_metrics.update(
+        {
+            "loan_to_income_ratio": grade_result.loan_to_income_ratio,
+            "balance_coverage_ratio": grade_result.balance_coverage_ratio,
+            "currency": currency,
+            "risk_grading_enabled": True,
+            "risk_score": grade_result.risk_score,
+            "max_score": grade_result.max_score,
+            "loan_grade": grade_result.loan_grade,
+            "risk_tier": grade_result.risk_tier,
+            "assigned_interest_rate": grade_result.assigned_interest_rate,
+            "risk_methodology": grade_result.methodology,
+            "risk_disclaimer": grade_result.disclaimer,
+            "risk_breakdown": [item.model_dump() for item in grade_result.breakdown],
+            "prediction_enabled": True,
+            "prediction_status": prediction_record["reason"],
+        }
+    )
+    session.application.prediction = prediction_record
+    session.application.submission_status = "verified_graded_and_predicted"
+
+    save_session(session, session_dir=SESSIONS_DIR)
+    return _workflow_json_response(
+        {
+            "status": "success",
+            "message": f"Predicted Result: {prediction_record['decision']}",
+            "prediction": prediction_record,
             "workflow": build_public_workflow_state(session),
         },
         session,

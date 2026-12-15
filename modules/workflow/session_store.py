@@ -86,6 +86,7 @@ class WorkflowApplicationRecord(BaseModel):
     submitted: bool = False
     submitted_at: str | None = None
     submission_status: str | None = None
+    prediction: dict[str, Any] | None = None
 
 
 class WorkflowSession(BaseModel):
@@ -298,6 +299,7 @@ def invalidate_step_and_downstream(session: WorkflowSession, from_step: StepKey)
     session.application.submitted = False
     session.application.submitted_at = None
     session.application.submission_status = None
+    session.application.prediction = None
 
     start_idx = WORKFLOW_STEPS.index(from_step)
     # Downstream steps remain unusable while any prerequisite step is unverified;
@@ -394,7 +396,7 @@ def build_public_workflow_state(session: WorkflowSession) -> dict[str, Any]:
         "active_step": get_active_step_name(session),
         "all_documents_verified": loan_unlocked,
         "loan_application_unlocked": loan_unlocked,
-        "prediction_enabled": False,
+        "prediction_enabled": True,
         "risk_grading_enabled": True,
         "steps": steps_payload,
         "application": session.application.model_dump() if loan_unlocked else {
@@ -405,5 +407,6 @@ def build_public_workflow_state(session: WorkflowSession) -> dict[str, Any]:
             "submitted": False,
             "submitted_at": None,
             "submission_status": None,
+            "prediction": None,
         },
     }

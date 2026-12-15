@@ -278,8 +278,12 @@ def test_sequential_workflow_end_to_end_with_real_ocr_and_prefill(sample_docs: d
         assert updated_pf["annual_income"] == 600000.0
         assert good_pf_edit.json()["workflow"]["steps"]["salary_slip"]["structured_summary"]["net_salary"] == 50000.0
 
-        # Even after all 3 docs are verified, legacy /predict remains disabled (503) in INR mode
-        pred_blocked = client.post(
+        # Cannot predict via workflow before Loan Application step is completed/saved (400)
+        pre_submit_pred = client.post("/api/workflow/application/predict")
+        assert pre_submit_pred.status_code == 400
+
+        # Verified session allows direct /predict using INR values (403 remains only for unverified calls)
+        pred_verified = client.post(
             "/predict",
             json={
                 "id": 11111,
@@ -288,18 +292,17 @@ def test_sequential_workflow_end_to_end_with_real_ocr_and_prefill(sample_docs: d
                 "person_home_ownership": "RENT",
                 "person_emp_length": 4.0,
                 "loan_intent": "PERSONAL",
-                "loan_grade": "A",
+                "loan_grade": "C",
                 "loan_amnt": 150000,
-                "loan_int_rate": 7.49,
+                "loan_int_rate": 13.49,
                 "loan_percent_income": 0.25,
                 "cb_person_cred_hist_length": 5,
             },
         )
-        assert pred_blocked.status_code == 503
-        pred_detail = pred_blocked.json()["detail"]
-        assert "no documented currency unit" in pred_detail
-        assert "500 to 35,000" in pred_detail
-        assert "USD" not in pred_detail
+        assert pred_verified.status_code == 200
+        pred_verified_body = pred_verified.json()
+        assert pred_verified_body["decision"] in {"Approved", "Rejected"}
+        assert "reason" in pred_verified_body and len(pred_verified_body["reason"]) > 15
 
         # Preview backend risk grade (read-only) before submit
         grade_resp = client.post(
@@ -318,7 +321,7 @@ def test_sequential_workflow_end_to_end_with_real_ocr_and_prefill(sample_docs: d
         assert len(ra["breakdown"]) == 4
         assert "not an actual cibil/fico" in ra["disclaimer"].lower()
 
-        # STEP 4: Submit verified loan application in INR (tampered loan_grade/int_rate ignored; prediction disabled)
+        # STEP 4: Submit verified loan application in INR (tampered loan_grade/int_rate ignored; prediction ready)
         submit_resp = client.post(
             "/api/workflow/application/submit",
             json={
@@ -337,12 +340,54 @@ def test_sequential_workflow_end_to_end_with_real_ocr_and_prefill(sample_docs: d
         assert sub_app["computed_metrics"]["loan_to_income_ratio"] == 0.25
         assert sub_app["computed_metrics"]["balance_coverage_ratio"] == round(126000.0 / 150000.0, 4)
         assert sub_app["computed_metrics"]["currency"] == "INR"
-        assert sub_app["computed_metrics"]["prediction_enabled"] is False
+        assert sub_app["computed_metrics"]["prediction_enabled"] is True
         assert sub_app["computed_metrics"]["risk_grading_enabled"] is True
         assert sub_app["computed_metrics"]["risk_score"] == 34
         assert sub_app["computed_metrics"]["loan_grade"] == "C"
         assert sub_app["computed_metrics"]["assigned_interest_rate"] == 13.49
         assert len(sub_app["computed_metrics"]["risk_breakdown"]) == 4
+        assert sub_app["prediction"] is None
+
+        # STEP 5: Predict Loan button endpoint computes model inputs and saves Approved/Rejected + reason
+        wf_pred_resp = client.post("/api/workflow/application/predict")
+        assert wf_pred_resp.status_code == 200
+        wf_pred = wf_pred_resp.json()["prediction"]
+        assert wf_pred["decision"] == "Approved"
+        assert wf_pred["currency"] == "INR"
+        assert wf_pred["reason"].startswith("Predicted Result: Approved")
+        assert len(wf_pred["reason_factors"]) > 0
+        assert wf_pred["model_inputs"]["person_income"] == 600000.0
+        assert wf_pred["model_inputs"]["loan_amnt"] == 150000.0
+        assert wf_pred["model_inputs"]["loan_grade"] == "C"
+        assert wf_pred["model_inputs"]["loan_int_rate"] == 13.49
+        assert wf_pred["model_inputs"]["loan_percent_income"] == 0.25
+
+        # Refreshing workflow state restores persisted prediction and reason
+        restored_pred = client.get("/api/workflow/state").json()["workflow"]["application"]["prediction"]
+        assert restored_pred is not None
+        assert restored_pred["decision"] == "Approved"
+        assert restored_pred["reason"] == wf_pred["reason"]
+
+        # Re-submitting high-risk INR loan clears old prediction and Predict Loan returns Rejected + reason
+        resubmit_high = client.post(
+            "/api/workflow/application/submit",
+            json={
+                "person_home_ownership": "RENT",
+                "loan_amnt": 420000,
+                "loan_intent": "PERSONAL",
+                "person_emp_length": 1.0,
+                "cb_person_cred_hist_length": 2,
+            },
+        )
+        assert resubmit_high.status_code == 200
+        assert resubmit_high.json()["workflow"]["application"]["prediction"] is None
+
+        wf_pred_high = client.post("/api/workflow/application/predict")
+        assert wf_pred_high.status_code == 200
+        high_pred = wf_pred_high.json()["prediction"]
+        assert high_pred["decision"] == "Rejected"
+        assert high_pred["reason"].startswith("Predicted Result: Rejected")
+        assert len(high_pred["reason_factors"]) > 0
     finally:
         client.post("/api/workflow/reset")
 
@@ -365,6 +410,9 @@ def test_salary_slip_missing_invalid_and_manual_correction_gates(monkeypatch: py
         )
         assert up1.status_code == 200
         assert up1.json()["workflow"]["steps"]["salary_slip"]["readiness"]["can_save"] is False
+        freq_field = up1.json()["workflow"]["steps"]["salary_slip"]["fields"]["payment_frequency"]
+        assert freq_field["display_status"] == "Missing"
+        assert freq_field["validation_message"] == "Required field 'payment_frequency' is missing."
         save_fail = client.post("/api/workflow/step/salary_slip/save", json={})
         assert save_fail.status_code == 422
         assert save_fail.json()["workflow"]["steps"]["salary_slip"]["verified"] is False
@@ -676,3 +724,13 @@ def test_risk_grading_methodology_all_grades_and_gating():
         assert res.assigned_interest_rate == GRADE_INTEREST_RATES[exp_grade]
         assert sum(b.points for b in res.breakdown) == res.risk_score
         assert "not an actual cibil/fico" in res.disclaimer.lower()
+
+
+def test_workflow_predict_endpoint_gates_and_reasons():
+    client = _new_client()
+    try:
+        # Unverified session cannot call /api/workflow/application/predict (403)
+        unverified_resp = client.post("/api/workflow/application/predict")
+        assert unverified_resp.status_code == 403
+    finally:
+        client.post("/api/workflow/reset")

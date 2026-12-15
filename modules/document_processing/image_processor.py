@@ -42,21 +42,37 @@ def load_image(image_path: Path) -> Image.Image:
         ) from exc
 
 
+def _downscale_if_oversized(
+    gray: np.ndarray,
+    max_dim: int = 2000,
+) -> tuple[np.ndarray, bool]:
+    """Shrink oversized phone-camera or high-DPI images before OpenCV & EasyOCR passes."""
+    height, width = gray.shape[:2]
+    longest = max(width, height)
+    if longest <= max_dim:
+        return gray, False
+
+    scale = max_dim / float(longest)
+    new_w = max(1, int(round(width * scale)))
+    new_h = max(1, int(round(height * scale)))
+    resized = cv2.resize(gray, (new_w, new_h), interpolation=cv2.INTER_AREA)
+    return resized, True
+
+
 def _upscale_if_small(
     gray: np.ndarray,
-    min_width: int = 950,
-    min_height: int = 600,
-    max_dim: int = 2400,
+    min_width: int = 900,
+    min_height: int = 550,
+    max_dim: int = 2000,
 ) -> tuple[np.ndarray, bool]:
-    """Scale compact images (<950x600) up cleanly (~2x) so dense table fonts stay readable."""
+    """Modestly upscale compact images (<900x550) up to 1.8x without bloating pixel count."""
     height, width = gray.shape[:2]
     if width >= min_width and height >= min_height:
         return gray, False
 
     scale_w = min_width / max(width, 1)
     scale_h = min_height / max(height, 1)
-    # Prefer crisp ~2x upscaling on compact document screenshots instead of slight fractional scaling.
-    scale = min(max(2.0, scale_w, scale_h), 2.5)
+    scale = min(max(1.5, scale_w, scale_h), 1.8)
 
     new_w = min(int(round(width * scale)), max_dim)
     new_h = min(int(round(height * scale)), max_dim)
@@ -72,15 +88,16 @@ def preprocess_image_for_ocr(
     page_number: int = 1,
     apply_threshold: bool | str = "auto",
 ) -> PreprocessedImage:
-    """Convert to grayscale, resize if small, enhance contrast, and threshold when useful."""
+    """Convert to grayscale, bound extreme dimensions, enhance contrast, and threshold when useful."""
     if image is None or image.width == 0 or image.height == 0:
         raise ImageProcessingError("Image has zero width or height.")
 
     original_size = (image.width, image.height)
     rgb_array = np.array(image.convert("RGB"))
-    gray = cv2.cvtColor(rgb_array, cv2.COLOR_RGB2GRAY)
+    gray_raw = cv2.cvtColor(rgb_array, cv2.COLOR_RGB2GRAY)
+    gray, was_downscaled = _downscale_if_oversized(gray_raw)
 
-    # Measure raw quality before enhancement using percentile dynamic range so
+    # Measure quality on bounded grayscale image using percentile dynamic range so
     # crisp sparse text on clean white pages is not misclassified as low contrast.
     brightness = float(np.mean(gray))
     contrast = float(np.std(gray))
@@ -143,6 +160,7 @@ def preprocess_image_for_ocr(
         "contrast": round(contrast, 2),
         "dynamic_range": round(dynamic_range, 2),
         "sharpness": round(sharpness, 2),
+        "was_downscaled": was_downscaled,
         "was_upscaled": was_upscaled,
         "contrast_enhanced": contrast_enhanced,
         "threshold_applied": should_threshold,

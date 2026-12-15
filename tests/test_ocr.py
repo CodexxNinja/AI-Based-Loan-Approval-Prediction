@@ -143,13 +143,31 @@ def test_home_page_has_sequential_workflow_and_removes_clutter():
     assert "Step 1 of 3 — Upload Salary Slip" in resp.text
     assert "Loan Application" in resp.text
     assert 'id="loanApplicationForm"' in resp.text
+    assert 'id="predictLoanBtn"' in resp.text
+    assert "color-scheme: dark;" in resp.text
+    assert ".select-dark option" in resp.text
+    assert "Predict Loan" in resp.text
+    assert "Predicted Result:" in resp.text
+    assert "Loan Application Form" in resp.text
+    assert "Step 4" not in resp.text
+    assert "Prefilled from Verified Documents" not in resp.text
+    assert "Edit &amp; Revalidate Prefilled Info" not in resp.text
+    assert 'value="DEBTCONSOLIDATION"' not in resp.text
+    assert 'value="HOMEIMPROVEMENT"' not in resp.text
+    assert "Project-Defined Risk Assessment" not in resp.text
+    assert 'id="riskDisclaimerNote"' not in resp.text
+    assert 'id="balCovDisplay"' not in resp.text
+    assert 'id="submissionSummaryText"' not in resp.text
+    assert 'id="predictReadyNote"' not in resp.text
+    assert 'id="predictionCurrencyPill"' not in resp.text
+    assert 'id="predictionReasonText"' not in resp.text
     assert "Original Raw Extracted Text (EasyOCR)" not in resp.text
     assert "Validation Summary" not in resp.text
     assert "Parsed Transactions" not in resp.text
     assert 'name="loan_grade"' not in resp.text
-    assert "no documented currency unit" in resp.text
-    assert "500 to" in resp.text and "35,000" in resp.text
-    assert "USD-trained" not in resp.text
+    assert "Disabled (Scale Compatibility Guard)" not in resp.text
+    assert "Automated ML Loan Prediction" not in resp.text
+    assert "no documented currency unit" not in resp.text
 
 
 # =========================================================
@@ -257,8 +275,17 @@ def test_pdf_and_image_processing(sample_docs: dict[str, Path], tmp_path: Path):
     assert pre.image_array.ndim == 2
     assert pre.processed_size[0] >= pre.original_size[0]
     assert pre.quality_metrics["was_upscaled"] is True
+    assert pre.quality_metrics["was_downscaled"] is False
     assert pre.quality_metrics["threshold_applied"] is True
     assert pre.quality_metrics["low_quality_warning"] is True
+
+    # Image preprocessing: oversized phone/scanner image downscaling
+    large_img = Image.new("RGB", (3200, 2400), color=(245, 245, 245))
+    pre_large = preprocess_image_for_ocr(large_img, page_number=1)
+    assert max(pre_large.processed_size) == 2000
+    assert pre_large.quality_metrics["original_width"] == 3200
+    assert pre_large.quality_metrics["original_height"] == 2400
+    assert pre_large.quality_metrics["was_downscaled"] is True
 
     # Corrupted image loading error
     bad_img = tmp_path / "corrupt.jpg"

@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass
 from functools import lru_cache
 import os
 from pathlib import Path
+import threading
 from typing import Any
 
 import numpy as np
@@ -13,6 +14,10 @@ from .pdf_processor import detect_file_type, render_pdf_to_images
 
 LOW_CONFIDENCE_THRESHOLD = 0.60
 DEFAULT_OCR_CACHE_DIR = Path(__file__).resolve().parents[2] / ".cache" / "easyocr"
+OCR_BATCH_SIZE = 16
+OCR_MAX_CANVAS_SIZE = 1800
+OCR_MIN_CANVAS_SIZE = 1280
+_READER_LOCK = threading.Lock()
 
 
 class OCREngineError(Exception):
@@ -60,17 +65,26 @@ class OCRDocumentResult:
 
 
 @lru_cache(maxsize=2)
-def get_ocr_reader(
-    languages: tuple[str, ...] = ("en",),
-    gpu: bool = False,
+def _build_cached_reader(
+    languages: tuple[str, ...],
+    gpu: bool,
 ) -> Any:
-    """Initialize and cache a reusable EasyOCR Reader instance."""
     try:
         import easyocr
+        import torch
     except ImportError as exc:
         raise OCREngineError(
             "EasyOCR is not installed. Run 'pip install easyocr' to enable OCR."
         ) from exc
+
+    if not gpu:
+        # Cap PyTorch CPU threads at 4 to prevent SMT/OpenMP contention on CRNN/LSTM inference.
+        cpu_count = os.cpu_count() or 4
+        target_threads = max(1, min(4, cpu_count))
+        try:
+            torch.set_num_threads(target_threads)
+        except Exception:
+            pass
 
     model_dir = Path(os.getenv("EASYOCR_MODEL_DIR", str(DEFAULT_OCR_CACHE_DIR)))
     user_net_dir = model_dir / "user_network"
@@ -80,6 +94,7 @@ def get_ocr_reader(
         return easyocr.Reader(
             list(languages),
             gpu=gpu,
+            quantize=False,
             model_storage_directory=str(model_dir),
             user_network_directory=str(user_net_dir),
             verbose=False,
@@ -88,6 +103,15 @@ def get_ocr_reader(
         raise OCREngineError(
             f"Failed to initialize EasyOCR reader: {exc}"
         ) from exc
+
+
+def get_ocr_reader(
+    languages: tuple[str, ...] = ("en",),
+    gpu: bool = False,
+) -> Any:
+    """Initialize and cache a reusable EasyOCR Reader instance in a thread-safe manner."""
+    with _READER_LOCK:
+        return _build_cached_reader(languages, gpu)
 
 
 def extract_text_from_image(
@@ -105,7 +129,17 @@ def extract_text_from_image(
     page_warnings = list(initial_warnings or [])
 
     try:
-        raw_results = active_reader.readtext(image_array, detail=1, paragraph=False)
+        canvas_size = min(
+            OCR_MAX_CANVAS_SIZE,
+            max(OCR_MIN_CANVAS_SIZE, int(max(image_array.shape[:2]))),
+        )
+        raw_results = active_reader.readtext(
+            image_array,
+            detail=1,
+            paragraph=False,
+            batch_size=OCR_BATCH_SIZE,
+            canvas_size=canvas_size,
+        )
     except Exception as exc:
         raise OCREngineError(
             f"EasyOCR failed on page {page_number}: {exc}"

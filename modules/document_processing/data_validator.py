@@ -913,7 +913,14 @@ def evaluate_workflow_step_readiness(
                     if (is_missing and not is_required)
                     else (
                         f"Required field '{field_name}' is missing."
-                        if (is_missing and is_required and not meta.validation_message)
+                        if (
+                            is_missing
+                            and is_required
+                            and (
+                                not meta.validation_message
+                                or meta.validation_message == "Optional field not present in document."
+                            )
+                        )
                         else meta.validation_message
                     )
                 )
