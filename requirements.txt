@@ -6,3 +6,10 @@ joblib
 scikit-learn
 jinja2
 python-multipart
+pydantic
+PyMuPDF
+easyocr
+pillow
+opencv-python-headless
+pytest
+reportlab
